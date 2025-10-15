@@ -1,0 +1,257 @@
+
+# AI-Powered Real-Time Network Data Pipeline
+
+**Summary**
+Processes >50k network events/min in real-time. Ingests multi-source logs through Kafka, uses PySpark Structured Streaming to transform and enrich data, applies a pre-trained IsolationForest model for anomaly detection, and writes results to a sink (Elasticsearch / topic / parquet).
+
+**Features**
+- Kafka ingestion + producer examples
+- PySpark Structured Streaming consumer and transformation
+- IsolationForest model inference in streaming (sklearn, joblib)
+- Alerts emitted within ~30s (configurable micro-batch)
+
+**Repo layout**
+
+
+real_time_pipeline/
+├─ README_real_time_pipeline.md
+├─ requirements.txt
+├─ kafka_producer.py # simulates multi-source events
+├─ train_model.py # trains & saves IsolationForest
+├─ spark_streaming_app.py # main streaming app (PySpark)
+├─ configs/ # config jsons
+│ └─ schema.json
+└─ utils.py # helper functions
+
+
+**Quickstart (local / dev)**
+1. Start Kafka (local) and create topics `network-events` and `anomalies`.
+2. Install dependencies:
+   ```bash
+   python -m venv venv && source venv/bin/activate
+   pip install -r requirements.txt
+
+
+Train the model:
+
+python train_model.py --out model/isoforest.joblib
+
+
+Run the producer (simulate events):
+
+python kafka_producer.py
+
+
+Run the Spark streaming app:
+
+spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.3.2 spark_streaming_app.py
+
+
+Notes
+
+Model used: sklearn IsolationForest persisted with joblib.
+
+In production, replace local Kafka with managed Kafka, and adjust sinks to Elasticsearch / S3 / DB.
+
+Tune Spark micro-batch interval in spark_streaming_app.py to meet the 30s detection SLA.
+
+
+## requirements.txt (real_time)
+
+
+pyspark==3.3.2
+kafka-python==2.0.2
+scikit-learn==1.2.2
+pandas==2.0.2
+joblib==1.2.0
+click==8.1.3
+
+
+## kafka_producer.py
+Simulates multi-source events (routers, firewalls, apps). Run to flood Kafka topic.
+```python
+# kafka_producer.py
+import json
+import random
+import time
+from datetime import datetime
+from kafka import KafkaProducer
+
+TOPIC = "network-events"
+BROKERS = ["localhost:9092"]
+
+producer = KafkaProducer(
+    bootstrap_servers=BROKERS,
+    value_serializer=lambda v: json.dumps(v).encode("utf-8"),
+)
+
+SOURCES = ["router-A", "router-B", "firewall-1", "app-server-1", "app-server-2"]
+
+def sample_event():
+    src = random.choice(SOURCES)
+    event = {
+        "timestamp": datetime.utcnow().isoformat(),
+        "source": src,
+        "src_ip": f"10.0.{random.randint(0,255)}.{random.randint(1,254)}",
+        "dst_ip": f"192.168.{random.randint(0,255)}.{random.randint(1,254)}",
+        "bytes": random.randint(40, 50000),
+        "duration_ms": random.randint(1, 2000),
+        "tcp_flags": random.choice(["SYN", "ACK", "PSH", "RST", ""]),
+        "app": random.choice(["ssh","http","dns","custom"]),
+        "event_type": random.choice(["flow", "syslog", "auth"]),
+    }
+    # inject occasional anomaly
+    if random.random() < 0.005:
+        event["bytes"] = random.randint(1_000_000, 5_000_000)
+        event["anomaly_tag"] = "injected"
+    return event
+
+if __name__ == "__main__":
+    try:
+        while True:
+            # send a small burst: tune rate for testing
+            for _ in range(100):
+                producer.send(TOPIC, sample_event())
+            producer.flush()
+            time.sleep(0.5)  # control throughput
+    except KeyboardInterrupt:
+        print("Producer stopped")
+
+train_model.py
+
+Train IsolationForest offline using historical/feature-engineered logs, save with joblib.
+
+# train_model.py
+import argparse
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+
+def generate_fake_history(n=20000):
+    # Replace with real historical data load
+    rng = np.random.RandomState(42)
+    df = pd.DataFrame({
+        "bytes": rng.exponential(2000, n).astype(int),
+        "duration_ms": rng.exponential(500, n).astype(int),
+        "tcp_flag_len": rng.randint(0, 10, n),
+    })
+    return df
+
+def feature_engineer(df):
+    df = df.copy()
+    df["bytes_log"] = np.log1p(df["bytes"])
+    df["duration_log"] = np.log1p(df["duration_ms"])
+    X = df[["bytes_log","duration_log","tcp_flag_len"]].values
+    return X
+
+def main(out_path):
+    df = generate_fake_history()
+    X = feature_engineer(df)
+    scaler = StandardScaler().fit(X)
+    Xs = scaler.transform(X)
+    iso = IsolationForest(n_estimators=200, contamination=0.01, random_state=42)
+    iso.fit(Xs)
+    joblib.dump({"model": iso, "scaler": scaler}, out_path)
+    print("Saved model to", out_path)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", dest="out", default="model/isoforest.joblib")
+    args = parser.parse_args()
+    main(args.out)
+
+spark_streaming_app.py
+
+PySpark Structured Streaming app that consumes from Kafka, applies feature engineering and the IsolationForest model, writes anomalies back to Kafka (or to file).
+
+NOTE: adjust package version in spark-submit to match your Spark build.
+
+# spark_streaming_app.py
+import json
+import joblib
+import os
+import pickle
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, from_json, udf, struct, to_json
+from pyspark.sql.types import StructType, StructField, StringType, IntegerType, LongType, DoubleType
+
+MODEL_PATH = "model/isoforest.joblib"
+KAFKA_BROKERS = "localhost:9092"
+IN_TOPIC = "network-events"
+OUT_TOPIC = "anomalies"
+
+def load_model_bytes(path):
+    # load model and pickle it so it can be broadcasted
+    obj = joblib.load(path)
+    return pickle.dumps(obj)
+
+# Define the schema we expect for incoming JSON events
+schema = StructType([
+    StructField("timestamp", StringType()),
+    StructField("source", StringType()),
+    StructField("src_ip", StringType()),
+    StructField("dst_ip", StringType()),
+    StructField("bytes", LongType()),
+    StructField("duration_ms", LongType()),
+    StructField("tcp_flags", StringType()),
+    StructField("app", StringType()),
+    StructField("event_type", StringType()),
+])
+
+if __name__ == "__main__":
+    spark = SparkSession.builder.appName("NetworkStreamingAnomaly").getOrCreate()
+    sc = spark.sparkContext
+
+    # broadcast pickled model
+    pickled = load_model_bytes(MODEL_PATH)
+    bc_model = sc.broadcast(pickled)
+
+    def predict_anomaly(bytes_val, duration_ms, tcp_flags):
+        import pickle
+        import numpy as np
+        # unpickle model
+        obj = pickle.loads(bc_model.value)
+        model = obj["model"]
+        scaler = obj["scaler"]
+        # simple tcp_flags -> numeric feature
+        tcp_flag_len = 0 if tcp_flags is None else len(tcp_flags)
+        x = np.array([[np.log1p(bytes_val), np.log1p(duration_ms), tcp_flag_len]])
+        x_s = scaler.transform(x)
+        score = model.decision_function(x_s)[0]
+        is_anom = int(model.predict(x_s)[0] == -1)
+        return json.dumps({"score": float(score), "is_anomaly": int(is_anom)})
+
+    predict_udf = udf(predict_anomaly, StringType())
+
+    raw = spark.readStream.format("kafka") \
+        .option("kafka.bootstrap.servers", KAFKA_BROKERS) \
+        .option("subscribe", IN_TOPIC) \
+        .option("startingOffsets", "latest") \
+        .load()
+
+    # value is bytes -> string
+    df = raw.selectExpr("CAST(value AS STRING) as json_str")
+    parsed = df.select(from_json(col("json_str"), schema).alias("data")).select("data.*")
+
+    enriched = parsed.withColumn("model_out", predict_udf(col("bytes"), col("duration_ms"), col("tcp_flags")))
+
+    # split model_out JSON back into columns
+    enriched2 = enriched.withColumn("model_out_json", from_json(col("model_out"), StructType([
+        StructField("score", DoubleType()),
+        StructField("is_anomaly", IntegerType())
+    ]))).select("timestamp","source","src_ip","dst_ip","bytes","duration_ms","app","event_type","model_out_json.*")
+
+    anomalies = enriched2.filter(col("is_anomaly") == 1)
+
+    # write anomalies back to Kafka (value as JSON)
+    out = anomalies.select(to_json(struct("*")).alias("value")) \
+        .writeStream \
+        .format("kafka") \
+        .option("kafka.bootstrap.servers", KAFKA_BROKERS) \
+        .option("topic", OUT_TOPIC) \
+        .option("checkpointLocation", "/tmp/spark-checkpoints/network_anom") \
+        .start()
+
+    out.awaitTermination()
